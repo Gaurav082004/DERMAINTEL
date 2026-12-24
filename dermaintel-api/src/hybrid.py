@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import threading
 import time
@@ -22,23 +23,22 @@ _DEFAULT_MIME_TYPE = "image/jpeg"
 _AI_PROMPT = """Classify this skin image as exactly one of: Acne, Alopecia, Eczema, Healthy.
 If uncertain, still choose the single closest class."""
 
-# Per-request timeout, in SECONDS, passed to the SDK's
-# client.interactions.create(timeout=...). Verified against the installed
-# google-genai SDK: it is applied by httpx to the connect/read/write/pool
-# phases of EACH HTTP attempt. It is NOT a hard wall-clock deadline for the
-# whole call.
+# Per-request HTTP timeout, in seconds. The SDK applies this to each
+# HTTP attempt; _AI_OVERALL_TIMEOUT_SECONDS separately bounds how long
+# this request waits for the complete Gemini classification.
 _AI_TIMEOUT_SECONDS = 60
+_AI_OVERALL_TIMEOUT_SECONDS = 65
 
-# SDK-internal retry policy. By default the SDK retried 408/409/429/5xx with
-# backoff (~95 s total on quota errors), delaying the CNN fallback past the
-# caller's 30 s timeout. Verified against google-genai 2.31.0:
-# HttpOptions(retry_options=HttpRetryOptions(attempts=N, http_status_codes=[...]))
-# is honored by interactions.create; `attempts` is normalized to >= 1 (so 0
-# cannot disable retries), but `http_status_codes` overrides the retryable set.
-# We keep a single retry for transient errors and EXCLUDE 429, so quota
-# exhaustion raises immediately and falls back to the CNN result.
-_AI_SDK_RETRY_ATTEMPTS = 1
+# google-genai 2.24.0 maps attempts=0 to zero retries for Interactions.
+# Keep this dependency pinned in requirements.txt because later SDK
+# versions may interpret this option differently.
+_AI_SDK_RETRY_ATTEMPTS = 0
 _AI_SDK_RETRY_STATUS_CODES = (408, 409, 500, 502, 503, 504)  # no 429
+
+# Timed-out SDK calls cannot be cancelled. Keep their number bounded;
+# requests with no available slot immediately fall back to the CNN.
+_MAX_CONCURRENT_AI_REQUESTS = 2
+_AI_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_AI_REQUESTS)
 
 _cached_client = None
 _client_init_lock = threading.Lock()
@@ -297,6 +297,7 @@ def _call_ai_provider(image_bytes: bytes, mime_type: str) -> str:
     )
 
     request_start = time.perf_counter()
+    logger.info("hybrid.predict(): Gemini classification request started.")
     try:
         interaction = client.interactions.create(
             model=model_name,
@@ -323,9 +324,15 @@ def _call_ai_provider(image_bytes: bytes, mime_type: str) -> str:
             },
             timeout=_AI_TIMEOUT_SECONDS,
         )
-    except Exception:
-        logger.exception(
-            "AI provider request failed in hybrid.predict()."
+    except Exception as exc:
+        status_code = getattr(exc, "code", None)
+        if not isinstance(status_code, int):
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "hybrid.predict(): Gemini HTTP/network request failed "
+            "(exception=%s, status=%s).",
+            type(exc).__name__,
+            status_code,
         )
         raise RuntimeError(
             "hybrid.predict(): AI provider request failed. "
@@ -398,6 +405,97 @@ def _compute_confidence(
     return _DISAGREEMENT_CONFIDENCE
 
 
+def _run_ai_classification(
+    image_bytes: bytes,
+    mime_type: str,
+    result_queue: "queue.Queue[tuple[Optional[str], Optional[Exception]]]",
+    worker_slots: threading.BoundedSemaphore,
+) -> None:
+    try:
+        try:
+            raw_ai_text = _call_ai_provider(image_bytes, mime_type)
+        except Exception as exc:
+            result_queue.put((None, exc))
+            return
+
+        try:
+            ai_label = _parse_ai_condition(raw_ai_text)
+        except Exception as exc:
+            logger.warning(
+                "hybrid.predict(): Gemini returned invalid/unparseable output "
+                "(exception=%s).",
+                type(exc).__name__,
+            )
+            result_queue.put((None, exc))
+            return
+
+        logger.info(
+            "hybrid.predict(): Gemini classification succeeded (condition=%s).",
+            ai_label,
+        )
+        result_queue.put((ai_label, None))
+    finally:
+        worker_slots.release()
+
+
+def _get_ai_condition(
+    image_bytes: bytes,
+    mime_type: str,
+) -> Optional[str]:
+    worker_slots = _AI_WORKER_SLOTS
+    if not worker_slots.acquire(blocking=False):
+        logger.warning(
+            "hybrid.predict(): Gemini capacity is full; skipping Gemini."
+        )
+        return None
+
+    deadline = time.monotonic() + _AI_OVERALL_TIMEOUT_SECONDS
+    result_queue: "queue.Queue[tuple[Optional[str], Optional[Exception]]]" = (
+        queue.Queue(maxsize=1)
+    )
+    worker = threading.Thread(
+        target=_run_ai_classification,
+        args=(image_bytes, mime_type, result_queue, worker_slots),
+        name="dermaintel-gemini",
+        daemon=True,
+    )
+    try:
+        worker.start()
+    except Exception as exc:
+        worker_slots.release()
+        logger.warning(
+            "hybrid.predict(): Could not start Gemini worker (exception=%s).",
+            type(exc).__name__,
+        )
+        return None
+
+    try:
+        ai_label, error = result_queue.get(
+            timeout=max(0.0, deadline - time.monotonic())
+        )
+    except queue.Empty:
+        logger.warning(
+            "hybrid.predict(): Gemini overall deadline exceeded after %.1f seconds.",
+            _AI_OVERALL_TIMEOUT_SECONDS,
+        )
+        return None
+
+    if time.monotonic() >= deadline:
+        logger.warning(
+            "hybrid.predict(): Gemini result arrived after the overall deadline."
+        )
+        return None
+
+    if error is not None:
+        logger.warning(
+            "hybrid.predict(): Gemini classification failed (exception=%s).",
+            type(error).__name__,
+        )
+        return None
+
+    return ai_label
+
+
 # ---------------------------------------------------------------------------
 # PUBLIC FUNCTION
 # ---------------------------------------------------------------------------
@@ -423,22 +521,11 @@ def predict(
           AI provider's condition (it is the tie-breaker in this hybrid
           layer, by deliberate design).
 
-    GEMINI AVAILABILITY (confirmation layer, never required): if calling
-    the AI provider or parsing its response fails for ANY reason --
-    missing/invalid configuration, network error, timeout, rate limiting,
-    quota exhaustion, a malformed/empty response, or any other
-    provider-side failure -- this function silently falls back to the
-    CNN's own prediction (final_condition = cnn_label, confidence =
-    cnn_confidence, unmodified) and returns normally, exactly as if the
-    AI provider had agreed with the CNN. The failure is logged
-    server-side (see logger.warning below) for debugging, but is NEVER
-    raised, returned, or otherwise exposed to the caller -- the return
-    shape is identical whether the AI provider succeeded, failed, or was
-    never reachable at all. This only applies to the AI-provider call and
-    response parsing specifically; cnn_prediction itself (the CNN's own
-    output) is still validated strictly and still raises ValueError if
-    malformed, since that is a different, legitimate failure mode
-    unrelated to the AI provider's availability.
+    Gemini is optional: provider errors, invalid output, and the overall
+    deadline all fall back to the already-computed CNN prediction. A
+    bounded number of daemon workers may outlive the deadline because a
+    synchronous SDK request cannot be cancelled. CNN input validation is
+    still strict and raises ValueError for malformed predictions.
 
     Args:
         image_bytes: The ORIGINAL uploaded image bytes (not the
@@ -474,24 +561,13 @@ def predict(
     cnn_confidence = _extract_cnn_confidence(cnn_prediction)
     resolved_mime_type = _resolve_mime_type(mime_type)
 
-    try:
-        raw_ai_text = _call_ai_provider(image_bytes, resolved_mime_type)
-        ai_label = _parse_ai_condition(raw_ai_text)
-    except Exception as exc:  # noqa: BLE001 - the AI provider is a
-        # confirmation layer only, never a required dependency: any
-        # failure of the call OR of parsing its response falls back to
-        # the CNN result below. Only the exception's type and message
-        # are logged (never the API key or any request headers).
-        logger.warning(
-            "hybrid.predict(): AI provider unavailable, falling back to "
-            "CNN-only prediction (cnn=%s). Reason: %s: %s",
-            cnn_label,
-            type(exc).__name__,
-            exc,
-        )
-        ai_label = None
+    ai_label = _get_ai_condition(image_bytes, resolved_mime_type)
 
     if ai_label is None:
+        logger.warning(
+            "hybrid.predict(): ResNet50 fallback activated (cnn=%s).",
+            cnn_label,
+        )
         final_condition = cnn_label
         confidence = cnn_confidence
     elif cnn_label == ai_label:

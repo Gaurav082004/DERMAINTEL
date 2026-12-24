@@ -9,9 +9,9 @@ import { IconAlertTriangle, IconScan } from '../../components/ui/icons';
 import { submitPrediction, ApiError } from '../../api/client';
 import './Processing.css';
 
-// Comfortably above Express's own FLASK_TIMEOUT_MS (30s default) so a
-// real slow-but-successful inference isn't cut off client-side first.
-const REQUEST_TIMEOUT_MS = 105000;
+// Include Render's documented ~1-minute free-service wake-up plus
+// Express's 120-second minimum upstream timeout and response transit.
+const REQUEST_TIMEOUT_MS = 195000;
 
 // Neutral, frontend-only progress messages. These are UI reassurance
 // text, NOT real backend events — the frontend has no visibility into
