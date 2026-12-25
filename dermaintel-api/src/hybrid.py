@@ -3,10 +3,13 @@ import json
 import logging
 import math
 import os
+import queue
 import re
 import threading
 import time
-from typing import Any, Dict, Optional
+import urllib.error
+import urllib.request
+from typing import Any, Callable, Dict, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -17,28 +20,31 @@ logger = logging.getLogger(__name__)
 ALLOWED_CLASSES = ("Acne", "Alopecia", "Eczema", "Healthy")
 _AI_API_KEY_ENV_VAR = "AI_API_KEY"
 _AI_MODEL_ENV_VAR = "AI_MODEL"
+_GROQ_API_KEY_ENV_VAR = "GROQ_API_KEY"
+_GROQ_MODEL_ENV_VAR = "GROQ_MODEL"
+_GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 _ALLOWED_MIME_TYPES = ("image/jpeg", "image/jpg", "image/png")
 _DEFAULT_MIME_TYPE = "image/jpeg"
 _AI_PROMPT = """Classify this skin image as exactly one of: Acne, Alopecia, Eczema, Healthy.
 If uncertain, still choose the single closest class."""
 
-# Per-request timeout, in SECONDS, passed to the SDK's
-# client.interactions.create(timeout=...). Verified against the installed
-# google-genai SDK: it is applied by httpx to the connect/read/write/pool
-# phases of EACH HTTP attempt. It is NOT a hard wall-clock deadline for the
-# whole call.
+# Per-request HTTP timeout, in seconds. The Gemini SDK applies this to
+# each HTTP attempt; Groq's HTTP call uses the same value. The shared
+# deadline separately bounds how long prediction waits for either.
 _AI_TIMEOUT_SECONDS = 60
+_AI_OVERALL_TIMEOUT_SECONDS = 65
 
-# SDK-internal retry policy. By default the SDK retried 408/409/429/5xx with
-# backoff (~95 s total on quota errors), delaying the CNN fallback past the
-# caller's 30 s timeout. Verified against google-genai 2.31.0:
-# HttpOptions(retry_options=HttpRetryOptions(attempts=N, http_status_codes=[...]))
-# is honored by interactions.create; `attempts` is normalized to >= 1 (so 0
-# cannot disable retries), but `http_status_codes` overrides the retryable set.
-# We keep a single retry for transient errors and EXCLUDE 429, so quota
-# exhaustion raises immediately and falls back to the CNN result.
-_AI_SDK_RETRY_ATTEMPTS = 1
+# google-genai 2.24.0 maps attempts=0 to zero retries for Interactions.
+# Keep this dependency pinned in requirements.txt because later SDK
+# versions may interpret this option differently.
+_AI_SDK_RETRY_ATTEMPTS = 0
 _AI_SDK_RETRY_STATUS_CODES = (408, 409, 500, 502, 503, 504)  # no 429
+
+# Timed-out provider calls cannot be cancelled. Bound each provider
+# independently so one stalled provider does not block the other.
+_MAX_CONCURRENT_AI_REQUESTS = 2
+_AI_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_AI_REQUESTS)
+_GROQ_WORKER_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_AI_REQUESTS)
 
 _cached_client = None
 _client_init_lock = threading.Lock()
@@ -200,6 +206,20 @@ def _get_model_name() -> str:
     return model_name
 
 
+def _get_groq_api_key() -> str:
+    api_key = os.environ.get(_GROQ_API_KEY_ENV_VAR)
+    if not api_key:
+        raise RuntimeError(f"{_GROQ_API_KEY_ENV_VAR} environment variable is not set.")
+    return api_key
+
+
+def _get_groq_model_name() -> str:
+    model_name = os.environ.get(_GROQ_MODEL_ENV_VAR)
+    if not model_name:
+        raise RuntimeError(f"{_GROQ_MODEL_ENV_VAR} environment variable is not set.")
+    return model_name
+
+
 def _resolve_mime_type(mime_type: Optional[str]) -> str:
     """Validate and normalize the provided MIME type, defaulting if absent."""
     if mime_type is None:
@@ -297,6 +317,7 @@ def _call_ai_provider(image_bytes: bytes, mime_type: str) -> str:
     )
 
     request_start = time.perf_counter()
+    logger.info("hybrid.predict(): Gemini classification request started.")
     try:
         interaction = client.interactions.create(
             model=model_name,
@@ -323,9 +344,15 @@ def _call_ai_provider(image_bytes: bytes, mime_type: str) -> str:
             },
             timeout=_AI_TIMEOUT_SECONDS,
         )
-    except Exception:
-        logger.exception(
-            "AI provider request failed in hybrid.predict()."
+    except Exception as exc:
+        status_code = getattr(exc, "code", None)
+        if not isinstance(status_code, int):
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        logger.warning(
+            "hybrid.predict(): Gemini HTTP/network request failed "
+            "(exception=%s, status=%s).",
+            type(exc).__name__,
+            status_code,
         )
         raise RuntimeError(
             "hybrid.predict(): AI provider request failed. "
@@ -353,6 +380,169 @@ def _call_ai_provider(image_bytes: bytes, mime_type: str) -> str:
         )
 
     return text
+
+
+def _call_groq_provider(image_bytes: bytes, mime_type: str) -> str:
+    api_key = _get_groq_api_key()
+    model_name = _get_groq_model_name()
+    encoded_image = base64.b64encode(image_bytes).decode("ascii")
+    image_mime_type = "image/jpeg" if mime_type == "image/jpg" else mime_type
+    image_url = f"data:{image_mime_type};base64,{encoded_image}"
+    request_body = {
+        "model": model_name,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            f"{_AI_PROMPT}\n"
+                            "Return a JSON object with a single condition field."
+                        ),
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": image_url},
+                    },
+                ],
+            }
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0,
+        "max_completion_tokens": 128,
+        "stream": False,
+    }
+    request = urllib.request.Request(
+        _GROQ_CHAT_COMPLETIONS_URL,
+        data=json.dumps(request_body).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "DERMAINTEL/1.0",
+        },
+        method="POST",
+    )
+
+    logger.info(
+        "hybrid.predict(): Groq vision request started (model=%s).",
+        model_name,
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=_AI_TIMEOUT_SECONDS) as response:
+            response_body = response.read()
+    except urllib.error.HTTPError as exc:
+        status_code = exc.code
+        try:
+            error_body = exc.read().decode("utf-8", errors="replace")
+        except OSError as read_exc:
+            error_body = f"<response body unavailable: {type(read_exc).__name__}>"
+        finally:
+            exc.close()
+
+        error_code = None
+        error_message = None
+        try:
+            error_payload = json.loads(error_body)
+        except json.JSONDecodeError:
+            error_payload = None
+        if isinstance(error_payload, dict):
+            error_details = error_payload.get("error")
+            if isinstance(error_details, dict):
+                error_code = error_details.get("code")
+                error_message = error_details.get("message")
+            elif isinstance(error_details, str):
+                error_message = error_details
+            error_code = error_code or error_payload.get("code")
+            error_message = error_message or error_payload.get("message")
+
+        safe_body = _redact_groq_error_body(error_body, api_key)
+        safe_message = (
+            _redact_groq_error_body(str(error_message), api_key)
+            if error_message is not None
+            else None
+        )
+        safe_code = (
+            _redact_groq_error_body(str(error_code), api_key)
+            if error_code is not None
+            else None
+        )
+        if safe_message is not None:
+            safe_message = safe_message[:1000]
+        if safe_code is not None:
+            safe_code = safe_code[:200]
+        if len(safe_body) > 4000:
+            safe_body = f"{safe_body[:4000]}...[truncated]"
+        logger.warning(
+            "hybrid.predict(): Groq HTTP request failed "
+            "(status=%s, code=%s, message=%s, body=%s).",
+            status_code,
+            safe_code,
+            safe_message,
+            safe_body,
+        )
+        raise RuntimeError("Groq HTTP request failed.") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning(
+            "hybrid.predict(): Groq network request failed (exception=%s).",
+            type(exc).__name__,
+        )
+        raise RuntimeError("Groq network request failed.") from None
+
+    try:
+        payload = json.loads(response_body.decode("utf-8"))
+        choices = payload.get("choices")
+        message = (
+            choices[0].get("message")
+            if isinstance(choices, list) and choices
+            else None
+        )
+        text = message.get("content") if isinstance(message, dict) else None
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        AttributeError,
+        IndexError,
+        TypeError,
+    ) as exc:
+        logger.warning(
+            "hybrid.predict(): Groq returned an invalid response envelope "
+            "(exception=%s).",
+            type(exc).__name__,
+        )
+        raise ValueError("Groq returned an invalid response envelope.") from None
+
+    if not isinstance(text, str) or not text.strip():
+        logger.warning("hybrid.predict(): Groq returned an empty response.")
+        raise ValueError("Groq returned an empty response.")
+
+    return text
+
+
+def _redact_groq_error_body(body: str, api_key: str) -> str:
+    safe_body = body.replace(api_key, "[REDACTED]") if api_key else body
+    safe_body = re.sub(
+        r'(?i)("(?:[^"]*(?:authorization|api[_-]?key|token|secret|password)[^"]*)"\s*:\s*)(?:"[^"]*"|[^,}\]]+)',
+        r'\1"[REDACTED]"',
+        safe_body,
+    )
+    safe_body = re.sub(
+        r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+",
+        "Bearer [REDACTED]",
+        safe_body,
+    )
+    safe_body = re.sub(
+        r"(?i)data:image/[^;]+;base64,[A-Za-z0-9+/=]+",
+        "data:image/[REDACTED];base64,[REDACTED]",
+        safe_body,
+    )
+    safe_body = re.sub(
+        r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|secret|password)=([^&\s\"']+)",
+        r"\1=[REDACTED]",
+        safe_body,
+    )
+    return safe_body
+
 
 # ---------------------------------------------------------------------------
 # Confidence - application-level decision confidence, NOT a clinical
@@ -398,6 +588,135 @@ def _compute_confidence(
     return _DISAGREEMENT_CONFIDENCE
 
 
+def _run_provider_classification(
+    provider_name: str,
+    provider_call: Callable[[bytes, str], str],
+    image_bytes: bytes,
+    mime_type: str,
+    result_queue: "queue.Queue[tuple[str, Optional[str], Optional[Exception]]]",
+    worker_slots: threading.BoundedSemaphore,
+) -> None:
+    try:
+        logger.info("hybrid.predict(): %s classification started.", provider_name)
+        try:
+            raw_ai_text = provider_call(image_bytes, mime_type)
+        except Exception as exc:
+            logger.warning(
+                "hybrid.predict(): %s classification failed (exception=%s).",
+                provider_name,
+                type(exc).__name__,
+            )
+            result_queue.put((provider_name, None, exc))
+            return
+
+        try:
+            ai_label = _parse_ai_condition(raw_ai_text)
+        except Exception as exc:
+            logger.warning(
+                "hybrid.predict(): %s returned invalid/unparseable output "
+                "(exception=%s).",
+                provider_name,
+                type(exc).__name__,
+            )
+            result_queue.put((provider_name, None, exc))
+            return
+
+        logger.info(
+            "hybrid.predict(): %s classification succeeded (condition=%s).",
+            provider_name,
+            ai_label,
+        )
+        result_queue.put((provider_name, ai_label, None))
+    finally:
+        worker_slots.release()
+
+
+def _get_first_ai_condition(
+    image_bytes: bytes,
+    mime_type: str,
+) -> Optional[str]:
+    deadline = time.monotonic() + _AI_OVERALL_TIMEOUT_SECONDS
+    result_queue: "queue.Queue[tuple[str, Optional[str], Optional[Exception]]]" = (
+        queue.Queue(maxsize=2)
+    )
+    providers = (
+        ("Gemini", _call_ai_provider, _AI_WORKER_SLOTS),
+        ("Groq", _call_groq_provider, _GROQ_WORKER_SLOTS),
+    )
+
+    active_workers = 0
+    for provider_name, provider_call, worker_slots in providers:
+        if not worker_slots.acquire(blocking=False):
+            logger.warning(
+                "hybrid.predict(): %s capacity is full; skipping this provider.",
+                provider_name,
+            )
+            continue
+
+        worker = threading.Thread(
+            target=_run_provider_classification,
+            args=(
+                provider_name,
+                provider_call,
+                image_bytes,
+                mime_type,
+                result_queue,
+                worker_slots,
+            ),
+            name=f"dermaintel-{provider_name.lower()}",
+            daemon=True,
+        )
+        try:
+            worker.start()
+            active_workers += 1
+        except Exception as exc:
+            worker_slots.release()
+            logger.warning(
+                "hybrid.predict(): Could not start %s worker (exception=%s).",
+                provider_name,
+                type(exc).__name__,
+            )
+
+    if active_workers == 0:
+        return None
+
+    completed_workers = 0
+    while completed_workers < active_workers:
+        try:
+            provider_name, ai_label, error = result_queue.get(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+        except queue.Empty:
+            logger.warning(
+                "hybrid.predict(): Shared AI deadline exceeded after %.1f seconds.",
+                _AI_OVERALL_TIMEOUT_SECONDS,
+            )
+            return None
+
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "hybrid.predict(): %s result arrived after the shared AI deadline.",
+                provider_name,
+            )
+            return None
+
+        completed_workers += 1
+        if error is not None:
+            continue
+
+        if ai_label is not None:
+            logger.info(
+                "hybrid.predict(): selected the first valid classification from %s.",
+                provider_name,
+            )
+            return ai_label
+
+    logger.warning(
+        "hybrid.predict(): Neither AI provider returned a valid classification."
+    )
+    return None
+
+
 # ---------------------------------------------------------------------------
 # PUBLIC FUNCTION
 # ---------------------------------------------------------------------------
@@ -423,22 +742,11 @@ def predict(
           AI provider's condition (it is the tie-breaker in this hybrid
           layer, by deliberate design).
 
-    GEMINI AVAILABILITY (confirmation layer, never required): if calling
-    the AI provider or parsing its response fails for ANY reason --
-    missing/invalid configuration, network error, timeout, rate limiting,
-    quota exhaustion, a malformed/empty response, or any other
-    provider-side failure -- this function silently falls back to the
-    CNN's own prediction (final_condition = cnn_label, confidence =
-    cnn_confidence, unmodified) and returns normally, exactly as if the
-    AI provider had agreed with the CNN. The failure is logged
-    server-side (see logger.warning below) for debugging, but is NEVER
-    raised, returned, or otherwise exposed to the caller -- the return
-    shape is identical whether the AI provider succeeded, failed, or was
-    never reachable at all. This only applies to the AI-provider call and
-    response parsing specifically; cnn_prediction itself (the CNN's own
-    output) is still validated strictly and still raises ValueError if
-    malformed, since that is a different, legitimate failure mode
-    unrelated to the AI provider's availability.
+    Gemini and Groq run concurrently as optional classifiers. The first
+    valid response is selected; provider errors, invalid output, and the
+    shared deadline fall back to the already-computed CNN prediction.
+    Bounded daemon workers may outlive the deadline because synchronous
+    requests cannot be cancelled. CNN input validation remains strict.
 
     Args:
         image_bytes: The ORIGINAL uploaded image bytes (not the
@@ -474,24 +782,13 @@ def predict(
     cnn_confidence = _extract_cnn_confidence(cnn_prediction)
     resolved_mime_type = _resolve_mime_type(mime_type)
 
-    try:
-        raw_ai_text = _call_ai_provider(image_bytes, resolved_mime_type)
-        ai_label = _parse_ai_condition(raw_ai_text)
-    except Exception as exc:  # noqa: BLE001 - the AI provider is a
-        # confirmation layer only, never a required dependency: any
-        # failure of the call OR of parsing its response falls back to
-        # the CNN result below. Only the exception's type and message
-        # are logged (never the API key or any request headers).
-        logger.warning(
-            "hybrid.predict(): AI provider unavailable, falling back to "
-            "CNN-only prediction (cnn=%s). Reason: %s: %s",
-            cnn_label,
-            type(exc).__name__,
-            exc,
-        )
-        ai_label = None
+    ai_label = _get_first_ai_condition(image_bytes, resolved_mime_type)
 
     if ai_label is None:
+        logger.warning(
+            "hybrid.predict(): ResNet50 fallback activated (cnn=%s).",
+            cnn_label,
+        )
         final_condition = cnn_label
         confidence = cnn_confidence
     elif cnn_label == ai_label:

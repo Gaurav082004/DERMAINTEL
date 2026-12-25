@@ -41,7 +41,12 @@ const app = express();
 // ---- Config ----
 const FLASK_URL = process.env.FLASK_URL || 'http://127.0.0.1:5000';
 const FLASK_PREDICT_PATH = process.env.FLASK_PREDICT_PATH || '/predict';
-const FLASK_TIMEOUT_MS = Number(process.env.FLASK_TIMEOUT_MS) || 90000;
+const MIN_FLASK_TIMEOUT_MS = 120000;
+const configuredFlaskTimeout = Number(process.env.FLASK_TIMEOUT_MS);
+const FLASK_TIMEOUT_MS =
+  Number.isFinite(configuredFlaskTimeout) && configuredFlaskTimeout > 0
+    ? Math.max(configuredFlaskTimeout, MIN_FLASK_TIMEOUT_MS)
+    : MIN_FLASK_TIMEOUT_MS;
 const CLIENT_ORIGIN = process.env.CLIENT_ORIGIN || 'http://localhost:5173';
 
 // Matches app.py's _ALLOWED_IMAGE_CONTENT_TYPES exactly.
