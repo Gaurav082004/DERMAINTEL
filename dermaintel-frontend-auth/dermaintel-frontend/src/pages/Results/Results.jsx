@@ -14,7 +14,6 @@ import {
   IconSun,
   IconWind,
   IconActivity,
-  IconClipboard,
   IconInbox,
   IconCheckCircle,
 } from '../../components/ui/icons';
@@ -27,6 +26,25 @@ import {
   SUPPORTED_CONDITIONS,
 } from '../../data/analysisData';
 import './Results.css';
+
+const RECOMMENDATION_SECTIONS = [
+  { key: 'morning_routine', prefix: 'morning', title: 'Morning Routine', emoji: '🌞' },
+  { key: 'evening_routine', prefix: 'evening', title: 'Evening Routine', emoji: '🌙' },
+  { key: 'product_categories', prefix: 'products', title: 'Recommended Products', emoji: '🧴' },
+  { key: 'home_care', prefix: 'home care', title: 'Home-Care Practices', emoji: '🏡' },
+  { key: 'avoid', prefix: 'avoid', title: 'Things to Avoid', emoji: '🚫' },
+  { key: 'lifestyle', prefix: 'lifestyle', title: 'Lifestyle Guidance', emoji: '🥗' },
+  {
+    key: 'consult_dermatologist',
+    prefix: 'when to consult',
+    title: 'When to Consult a Dermatologist',
+    emoji: '🩺',
+  },
+];
+
+const RECOMMENDATION_SECTION_BY_PREFIX = new Map(
+  RECOMMENDATION_SECTIONS.map((section) => [section.prefix, section]),
+);
 
 /**
  * Best-effort, generic text for one entry of the backend's
@@ -47,6 +65,42 @@ function recommendationText(item) {
     }
   }
   return String(item);
+}
+
+function groupRecommendations(items) {
+  const grouped = new Map(
+    RECOMMENDATION_SECTIONS.map((section) => [section.key, { ...section, items: [] }]),
+  );
+  const additionalGuidance = [];
+
+  items.forEach((item) => {
+    const text = recommendationText(item).trim();
+    const match = /^([^:]+):\s*(.*)$/.exec(text);
+    const section = match
+      ? RECOMMENDATION_SECTION_BY_PREFIX.get(match[1].trim().toLowerCase())
+      : null;
+
+    if (section) {
+      grouped.get(section.key).items.push(match[2].trim() || text);
+    } else {
+      additionalGuidance.push(text);
+    }
+  });
+
+  const sections = RECOMMENDATION_SECTIONS
+    .map((section) => grouped.get(section.key))
+    .filter((section) => section.items.length > 0);
+
+  if (additionalGuidance.length > 0) {
+    sections.push({
+      key: 'additional_guidance',
+      title: 'Additional Guidance',
+      emoji: null,
+      items: additionalGuidance,
+    });
+  }
+
+  return sections;
 }
 
 /**
@@ -115,6 +169,9 @@ export default function Results() {
     stress: data.stress,
   };
   const recommendations = Array.isArray(data.recommendation) ? data.recommendation : [];
+  const recommendationSections = groupRecommendations(recommendations);
+  const isHealthy = condition === 'Healthy';
+  const recommendationTier = ['Low', 'Medium', 'High'].includes(tierRaw) ? tierRaw : null;
   const swatchTone = conditionTone(condition);
 
   const analyzedLabel = new Date(receivedAt).toLocaleString(undefined, {
@@ -214,7 +271,7 @@ export default function Results() {
                   {Number.isFinite(riskScore) ? Math.round(riskScore) : '—'}
                   <span className="results-risk__score-max">/100</span>
                 </div>
-                <Badge tone={tierTone}>{formatTierLabel(tierRaw)} Risk</Badge>
+                {!isHealthy ? <Badge tone={tierTone}>{formatTierLabel(tierRaw)} Risk</Badge> : null}
               </div>
 
               <div className="results-risk__bar-track">
@@ -303,20 +360,105 @@ export default function Results() {
       <PageSection
         eyebrow="Guidance"
         title="Recommendations"
-        description="Recommendations returned by the DERMAINTEL backend for the predicted condition and risk tier. Not a substitute for professional dermatological care."
+        description={
+          isHealthy
+            ? 'Simple, positive habits to support skin comfort and help you notice changes.'
+            : 'Practical routines and safety guidance for the predicted condition and recommendation level.'
+        }
       >
         {recommendations.length > 0 ? (
-          <div className="results-recommend-grid">
-            {recommendations.map((item, index) => (
-              <Card key={index} padding="md" className="results-recommend-card">
-                <div className="results-recommend-card__header">
-                  <span className="results-recommend-card__icon">
-                    <IconClipboard />
+          <div className={`results-recommendations${isHealthy ? ' results-recommendations--healthy' : ''}`}>
+            <div className="results-recommendations__intro">
+              <div>
+                <span className="results-recommendations__eyebrow">
+                  {isHealthy ? 'Skin wellness' : 'Guidance for predicted result'}
+                </span>
+                <h3 className="results-recommendations__title">
+                  {isHealthy ? 'Keep up the good care' : `${condition} care guidance`}
+                </h3>
+                <p className="results-recommendations__summary">
+                  {isHealthy
+                    ? 'Your image was classified as Healthy. Maintain comfortable routines and keep an eye out for changes.'
+                    : 'This recommendation level guides how to monitor and when to seek advice; it is not a confirmed diagnosis or validated measure of severity.'}
+                </p>
+              </div>
+              {!isHealthy && recommendationTier ? (
+                <span
+                  className={`results-recommendations__tier results-recommendations__tier--${recommendationTier.toLowerCase()}`}
+                  aria-label={`${recommendationTier} recommendation level`}
+                >
+                  <span className="results-recommendations__tier-dot" aria-hidden="true" />
+                  {recommendationTier} guidance
+                </span>
+              ) : null}
+            </div>
+
+            <div className="results-recommendations__disclaimer" role="note">
+              <strong>Educational guidance only.</strong> The automated result is not a medical diagnosis and does
+              not replace advice from a qualified healthcare professional. If symptoms are severe, sudden, spreading
+              or worrying, seek medical care whatever your risk level.
+            </div>
+
+            <div className="results-recommend-sections">
+              {recommendationSections.map((section) => {
+                const heading = (
+                  <span className="results-recommend-section__heading">
+                    {section.emoji ? (
+                      <span className="results-recommend-section__emoji" aria-hidden="true">
+                        {section.emoji}
+                      </span>
+                    ) : null}
+                    <span>{section.title}</span>
                   </span>
-                </div>
-                <p className="results-recommend-card__description">{recommendationText(item)}</p>
-              </Card>
-            ))}
+                );
+                const recommendationsList = (
+                  <ul className="results-recommend-section__list">
+                    {section.items.map((recommendation, index) => {
+                      const productLabelEnd = section.key === 'product_categories'
+                        ? recommendation.indexOf(':')
+                        : -1;
+
+                      return (
+                        <li key={`${section.key}-${index}`}>
+                          {productLabelEnd > 0 && productLabelEnd < 40 ? (
+                            <>
+                              <strong>{recommendation.slice(0, productLabelEnd + 1)}</strong>
+                              {recommendation.slice(productLabelEnd + 1)}
+                            </>
+                          ) : recommendation}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                );
+
+                if (section.key === 'consult_dermatologist') {
+                  return (
+                    <section
+                      className="results-recommend-section results-recommend-section--consult"
+                      key={section.key}
+                      aria-labelledby={`recommendation-${section.key}`}
+                    >
+                      <h3 id={`recommendation-${section.key}`} className="results-recommend-section__static-heading">
+                        {heading}
+                      </h3>
+                      {recommendationsList}
+                    </section>
+                  );
+                }
+
+                return (
+                  <details
+                    className={`results-recommend-section${section.key === 'additional_guidance' ? ' results-recommend-section--additional' : ''}`}
+                    key={section.key}
+                    open={section.key === 'morning_routine'}
+                  >
+                    <summary className="results-recommend-section__summary">{heading}</summary>
+                    {recommendationsList}
+                  </details>
+                );
+              })}
+            </div>
           </div>
         ) : (
           <Card padding="lg">
