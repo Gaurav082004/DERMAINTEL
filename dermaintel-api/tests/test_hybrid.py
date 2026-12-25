@@ -1,53 +1,211 @@
+import base64
+import io
+import json
+import os
 import threading
 import time
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 from src import hybrid
 
 
-class HybridFallbackTests(unittest.TestCase):
+class HybridProviderTests(unittest.TestCase):
     def setUp(self):
-        self.cnn_prediction = {
-            "predicted_label": "Acne",
-            "confidence": 0.82,
-        }
+        self.cnn_prediction = {"predicted_label": "Acne", "confidence": 0.82}
 
     def call_predict(self):
         return hybrid.predict(b"test-image", self.cnn_prediction, "image/png")
 
-    def test_gemini_success_preserves_agreement_and_disagreement_logic(self):
+    def test_groq_builds_a_vision_request_for_the_configured_model(self):
+        response_body = json.dumps(
+            {
+                "choices": [
+                    {"message": {"content": '{"condition":"Healthy"}'}}
+                ]
+            }
+        ).encode("utf-8")
+        fake_response = io.BytesIO(response_body)
+
         with (
-            patch.object(hybrid, "_AI_WORKER_SLOTS", threading.BoundedSemaphore(2)),
+            patch.dict(
+                os.environ,
+                {
+                    "GROQ_API_KEY": "test-key-not-a-credential",
+                    "GROQ_MODEL": "qwen/qwen3.8-27b",
+                },
+            ),
             patch.object(
-                hybrid,
-                "_call_ai_provider",
-                side_effect=[
-                    '{"condition":"Acne"}',
-                    '{"condition":"Eczema"}',
-                ],
+                hybrid.urllib.request, "urlopen", return_value=fake_response
+            ) as urlopen,
+        ):
+            result = hybrid._call_groq_provider(b"test-image", "image/jpg")
+
+        request = urlopen.call_args.args[0]
+        request_body = json.loads(request.data.decode("utf-8"))
+        image_url = request_body["messages"][0]["content"][1]["image_url"]["url"]
+        self.assertEqual(result, '{"condition":"Healthy"}')
+        self.assertEqual(request.full_url, hybrid._GROQ_CHAT_COMPLETIONS_URL)
+        self.assertEqual(urlopen.call_args.kwargs["timeout"], 60)
+        self.assertEqual(request_body["model"], "qwen/qwen3.8-27b")
+        self.assertEqual(request_body["response_format"], {"type": "json_object"})
+        self.assertTrue(
+            image_url.startswith(
+                "data:image/jpeg;base64,"
+                + base64.b64encode(b"test-image").decode("ascii")
+            )
+        )
+
+        groq_api_key = "test-groq-secret"
+        http_error = urllib.error.HTTPError(
+            hybrid._GROQ_CHAT_COMPLETIONS_URL,
+            403,
+            "Forbidden",
+            None,
+            io.BytesIO(
+                json.dumps(
+                    {
+                        "error": {
+                            "message": f"Access denied for {groq_api_key}",
+                            "code": "forbidden",
+                            "authorization": f"Bearer {groq_api_key}",
+                        }
+                    }
+                ).encode("utf-8")
+            ),
+        )
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "GROQ_API_KEY": groq_api_key,
+                    "GROQ_MODEL": "qwen/qwen3.8-27b",
+                },
+            ),
+            patch.object(
+                hybrid.urllib.request, "urlopen", side_effect=http_error
             ),
         ):
-            agreed = self.call_predict()
-            disagreed = self.call_predict()
+            with self.assertLogs(hybrid.logger, level="WARNING") as captured_logs:
+                with self.assertRaises(RuntimeError):
+                    hybrid._call_groq_provider(b"test-image", "image/png")
+        log_output = "\n".join(captured_logs.output)
+        self.assertIn("status=403", log_output)
+        self.assertIn("code=forbidden", log_output)
+        self.assertIn("Access denied for [REDACTED]", log_output)
+        self.assertIn('"authorization": "[REDACTED]"', log_output)
+        self.assertNotIn(groq_api_key, log_output)
+        self.assertTrue(http_error.fp.closed)
 
-        self.assertEqual(agreed, {"condition": "Acne", "confidence": 0.82})
-        self.assertEqual(disagreed, {"condition": "Eczema", "confidence": 0.5})
+    def fresh_provider_slots(self, capacity=2):
+        return (
+            patch.object(
+                hybrid, "_AI_WORKER_SLOTS", threading.BoundedSemaphore(capacity)
+            ),
+            patch.object(
+                hybrid, "_GROQ_WORKER_SLOTS", threading.BoundedSemaphore(capacity)
+            ),
+        )
 
-    def test_http_503_and_network_errors_fall_back_to_cnn(self):
-        for error in (RuntimeError("Gemini HTTP 503"), OSError("network unavailable")):
-            with self.subTest(error=type(error).__name__):
+    def test_concurrent_success_selects_first_valid_result(self):
+        both_started = threading.Barrier(2)
+        release_gemini = threading.Event()
+        gemini_finished = threading.Event()
+
+        def gemini_call(*_):
+            both_started.wait(timeout=1)
+            try:
+                release_gemini.wait(timeout=1)
+                return '{"condition":"Alopecia"}'
+            finally:
+                gemini_finished.set()
+
+        def groq_call(*_):
+            both_started.wait(timeout=1)
+            return '{"condition":"Acne"}'
+
+        try:
+            gemini_slots, groq_slots = self.fresh_provider_slots()
+            with (
+                gemini_slots,
+                groq_slots,
+                patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 1),
+                patch.object(hybrid, "_call_ai_provider", side_effect=gemini_call),
+                patch.object(hybrid, "_call_groq_provider", side_effect=groq_call),
+            ):
+                result = self.call_predict()
+                release_gemini.set()
+                self.assertTrue(gemini_finished.wait(1))
+                self.assertEqual(
+                    result, {"condition": "Acne", "confidence": 0.82}
+                )
+        finally:
+            release_gemini.set()
+
+    def test_groq_wins_when_gemini_fails(self):
+        gemini_slots, groq_slots = self.fresh_provider_slots()
+        with (
+            gemini_slots,
+            groq_slots,
+            patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 1),
+            patch.object(
+                hybrid, "_call_ai_provider", side_effect=RuntimeError("Gemini 503")
+            ),
+            patch.object(
+                hybrid,
+                "_call_groq_provider",
+                return_value='{"condition":"Eczema"}',
+            ),
+        ):
+            result = self.call_predict()
+
+        self.assertEqual(result, {"condition": "Eczema", "confidence": 0.5})
+
+    def test_gemini_wins_when_groq_fails(self):
+        gemini_slots, groq_slots = self.fresh_provider_slots()
+        with (
+            gemini_slots,
+            groq_slots,
+            patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 1),
+            patch.object(
+                hybrid, "_call_ai_provider", return_value='{"condition":"Alopecia"}'
+            ),
+            patch.object(
+                hybrid, "_call_groq_provider", side_effect=OSError("network failure")
+            ),
+        ):
+            result = self.call_predict()
+
+        self.assertEqual(result, {"condition": "Alopecia", "confidence": 0.5})
+
+    def test_both_failed_or_invalid_responses_use_resnet(self):
+        scenarios = (
+            (RuntimeError("Gemini 503"), OSError("Groq rate limit")),
+            ("invalid Gemini JSON", '{"condition":"not-a-class"}'),
+        )
+        for gemini_response, groq_response in scenarios:
+            with self.subTest(gemini_response=type(gemini_response).__name__):
+                gemini_slots, groq_slots = self.fresh_provider_slots()
+                gemini_options = (
+                    {"side_effect": gemini_response}
+                    if isinstance(gemini_response, Exception)
+                    else {"return_value": gemini_response}
+                )
+                groq_options = (
+                    {"side_effect": groq_response}
+                    if isinstance(groq_response, Exception)
+                    else {"return_value": groq_response}
+                )
                 with (
+                    gemini_slots,
+                    groq_slots,
+                    patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 1),
                     patch.object(
-                        hybrid,
-                        "_AI_WORKER_SLOTS",
-                        threading.BoundedSemaphore(2),
+                        hybrid, "_call_ai_provider", **gemini_options
                     ),
                     patch.object(
-                        hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 0.5
-                    ),
-                    patch.object(
-                        hybrid, "_call_ai_provider", side_effect=error
+                        hybrid, "_call_groq_provider", **groq_options
                     ),
                 ):
                     result = self.call_predict()
@@ -56,62 +214,19 @@ class HybridFallbackTests(unittest.TestCase):
                     result, {"condition": "Acne", "confidence": 0.82}
                 )
 
-    def test_invalid_gemini_response_falls_back_to_cnn(self):
-        with (
-            patch.object(hybrid, "_AI_WORKER_SLOTS", threading.BoundedSemaphore(2)),
-            patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 0.5),
-            patch.object(hybrid, "_call_ai_provider", return_value="not json"),
-        ):
-            result = self.call_predict()
-
-        self.assertEqual(result, {"condition": "Acne", "confidence": 0.82})
-
-    def test_deadline_returns_cnn_without_waiting_for_late_gemini(self):
-        started = threading.Event()
-        release_worker = threading.Event()
-        worker_finished = threading.Event()
-
-        def slow_provider(*_):
-            started.set()
-            try:
-                release_worker.wait()
-                return '{"condition":"Eczema"}'
-            finally:
-                worker_finished.set()
-
-        try:
-            with (
-                patch.object(
-                    hybrid, "_AI_WORKER_SLOTS", threading.BoundedSemaphore(1)
-                ),
-                patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 0.03),
-                patch.object(hybrid, "_call_ai_provider", side_effect=slow_provider),
-            ):
-                start = time.monotonic()
-                result = self.call_predict()
-                elapsed = time.monotonic() - start
-                self.assertTrue(started.is_set())
-                self.assertLess(elapsed, 0.3)
-                self.assertEqual(
-                    result, {"condition": "Acne", "confidence": 0.82}
-                )
-        finally:
-            release_worker.set()
-            self.assertTrue(worker_finished.wait(1))
-
-    def test_full_worker_capacity_skips_gemini_without_spawning_more_workers(self):
+    def test_deadline_and_provider_capacity_remain_bounded(self):
         release_workers = threading.Event()
         workers_finished = threading.Event()
+        gemini_started = threading.Event()
+        groq_started = threading.Event()
         lock = threading.Lock()
-        calls = 0
         finished = 0
 
-        def blocked_provider(*_):
-            nonlocal calls, finished
-            with lock:
-                calls += 1
+        def blocked_provider(started):
+            nonlocal finished
+            started.set()
             try:
-                release_workers.wait()
+                release_workers.wait(timeout=2)
                 return '{"condition":"Eczema"}'
             finally:
                 with lock:
@@ -120,32 +235,38 @@ class HybridFallbackTests(unittest.TestCase):
                         workers_finished.set()
 
         try:
+            gemini_slots, groq_slots = self.fresh_provider_slots(capacity=1)
             with (
+                gemini_slots,
+                groq_slots,
+                patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 0.05),
                 patch.object(
-                    hybrid, "_AI_WORKER_SLOTS", threading.BoundedSemaphore(2)
-                ),
-                patch.object(hybrid, "_AI_OVERALL_TIMEOUT_SECONDS", 0.2),
+                    hybrid,
+                    "_call_ai_provider",
+                    side_effect=lambda *_: blocked_provider(gemini_started),
+                ) as gemini_mock,
                 patch.object(
-                    hybrid, "_call_ai_provider", side_effect=blocked_provider
-                ),
+                    hybrid,
+                    "_call_groq_provider",
+                    side_effect=lambda *_: blocked_provider(groq_started),
+                ) as groq_mock,
             ):
-                self.assertEqual(
-                    self.call_predict(),
-                    {"condition": "Acne", "confidence": 0.82},
-                )
-                self.assertEqual(
-                    self.call_predict(),
-                    {"condition": "Acne", "confidence": 0.82},
-                )
+                first_result = self.call_predict()
+                self.assertTrue(gemini_started.wait(1))
+                self.assertTrue(groq_started.wait(1))
                 start = time.monotonic()
-                third_result = self.call_predict()
-                third_elapsed = time.monotonic() - start
+                second_result = self.call_predict()
+                elapsed = time.monotonic() - start
 
                 self.assertEqual(
-                    third_result, {"condition": "Acne", "confidence": 0.82}
+                    first_result, {"condition": "Acne", "confidence": 0.82}
                 )
-                self.assertLess(third_elapsed, 0.1)
-                self.assertEqual(calls, 2)
+                self.assertEqual(
+                    second_result, {"condition": "Acne", "confidence": 0.82}
+                )
+                self.assertLess(elapsed, 0.1)
+                self.assertEqual(gemini_mock.call_count, 1)
+                self.assertEqual(groq_mock.call_count, 1)
         finally:
             release_workers.set()
             self.assertTrue(workers_finished.wait(1))
