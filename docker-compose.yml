@@ -1,0 +1,107 @@
+services:
+  model-download:
+    build:
+      context: ./dermaintel-api
+      dockerfile: Dockerfile
+    command: ["python", "download_models_from_s3.py"]
+    restart: "no"
+    init: true
+    environment:
+      MODEL_ARTIFACTS_S3_BUCKET: ${MODEL_ARTIFACTS_S3_BUCKET:?Set MODEL_ARTIFACTS_S3_BUCKET in .env}
+      MODEL_ARTIFACTS_S3_PREFIX: ${MODEL_ARTIFACTS_S3_PREFIX:-dermaintel/models}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-ap-south-1}
+    volumes:
+      - type: bind
+        source: ./dermaintel-api/artifacts
+        target: /app/artifacts
+        bind:
+          create_host_path: false
+    networks:
+      - app
+
+  ml:
+    build:
+      context: ./dermaintel-api
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      model-download:
+        condition: service_completed_successfully
+    expose:
+      - "5000"
+    environment:
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GROQ_MODEL: ${GROQ_MODEL:-qwen/qwen3.8-27b}
+    volumes:
+      - type: bind
+        source: ./dermaintel-api/artifacts
+        target: /app/artifacts
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, urllib.request; response = urllib.request.urlopen('http://127.0.0.1:5000/health', timeout=5); health = json.load(response); assert health.get('status') == 'ok' and health.get('models_loaded') is True"
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 300s
+    stop_grace_period: 5m
+    networks:
+      - app
+
+  express:
+    build:
+      context: ./express-backend/backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      ml:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:5001:5001"
+    expose:
+      - "5001"
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: "5001"
+      FLASK_URL: http://ml:5000
+      FLASK_PREDICT_PATH: ${FLASK_PREDICT_PATH:-/predict}
+      FLASK_TIMEOUT_MS: "260000"
+      CLIENT_ORIGIN: ${CLIENT_ORIGIN:?Set CLIENT_ORIGIN in .env}
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI in .env}
+      SESSION_SECRET: ${SESSION_SECRET:?Set SESSION_SECRET in .env}
+      SESSION_MAX_AGE_MS: ${SESSION_MAX_AGE_MS:-604800000}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:?Set GOOGLE_CLIENT_ID in .env}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:?Set GOOGLE_CLIENT_SECRET in .env}
+      GOOGLE_CALLBACK_URL: ${GOOGLE_CALLBACK_URL:?Set GOOGLE_CALLBACK_URL in .env}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      EMAIL_FROM: ${EMAIL_FROM:-no-reply@dermaintel.local}
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:5001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    stop_grace_period: 5m
+    networks:
+      - app
+
+networks:
+  app:
+    name: dermaintel
+    driver: bridge

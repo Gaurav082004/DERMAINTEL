@@ -1,0 +1,8 @@
+{
+  "artifacts": {
+    "skin_model_final_v3_TTA.keras": "7db0ecfaad8920c2a657dfd1bdb9182236431f288e967a779b05352f61a09d66",
+    "mlp_model.keras": "a0bb093bc4e40b8c549c9bbc80c9bdb91b5137d20ae00b4288a295b57e5d20ab",
+    "feature_scaler.pkl": "c41c6908013f027de89487fd10cd176571f5286716d11ad10442afcad07137ef",
+    "mlp_model.weights.h5": "f61d0f7f132a2d18590dbfaf984f7e86f237d44d51994b7554a92b8e7e8dbc2a"
+  }
+}

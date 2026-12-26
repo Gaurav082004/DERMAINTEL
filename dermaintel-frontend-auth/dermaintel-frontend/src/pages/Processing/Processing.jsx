@@ -9,9 +9,8 @@ import { IconAlertTriangle, IconScan } from '../../components/ui/icons';
 import { submitPrediction, ApiError } from '../../api/client';
 import './Processing.css';
 
-// Include Render's documented ~1-minute free-service wake-up plus
-// Express's 120-second minimum upstream timeout and response transit.
-const REQUEST_TIMEOUT_MS = 195000;
+// Allow the Flask/Gunicorn deadline and Express upstream wait to complete.
+const REQUEST_TIMEOUT_MS = 300000;
 
 // Neutral, frontend-only progress messages. These are UI reassurance
 // text, NOT real backend events — the frontend has no visibility into

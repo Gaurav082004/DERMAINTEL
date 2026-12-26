@@ -103,7 +103,7 @@ from a qualified healthcare professional.
   Risk estimator       Multilayer Perceptron (MLP)
   Explainability       Grad-CAM
   Persistence          MongoDB
-  Production hosting   Vercel, Render, Azure
+  Production hosting   S3/CloudFront, EC2/Docker Compose, MongoDB Atlas
 
 Use each service's dependency manifests as the source of truth for exact
 package versions.
@@ -123,6 +123,7 @@ DERMAINTEL/
 │   ├── app.py                      # Flask inference API
 │   ├── config.py                   # Service configuration
 │   ├── download_models.py          # Model download helper
+│   ├── download_models_from_s3.py  # Verified private-S3 artifact startup
 │   ├── requirements.txt            # Python dependencies
 │   └── runtime.txt                 # Runtime configuration
 ├── dermaintel-frontend-auth/       # React frontend and authentication UI
@@ -177,11 +178,11 @@ cd dermaintel-frontend-auth/dermaintel-frontend
 npm install
 ```
 
-Create the frontend environment file expected by the code. The known
-frontend API variable is:
+Set the frontend API base URL before building or starting Vite. The
+frontend reads this build-time variable:
 
 ``` env
-VITE_API_URL=http://localhost:5001
+VITE_API_BASE_URL=http://localhost:5001
 ```
 
 Run the frontend using the script defined in that directory's
@@ -268,31 +269,23 @@ current code.
 
 ## Environment configuration
 
-Variable names can differ between branches and services. Check the
-current source before deployment.
+The current source reads these variables:
 
-  ------------------------------------------------------------------------------------
-  Variable                Purpose                 Example / placeholder
-  ----------------------- ----------------------- ------------------------------------
-  `VITE_API_URL`          Express API base URL    `http://localhost:5001`
-                          for the frontend        
+| Variable | Purpose |
+| --- | --- |
+| `VITE_API_BASE_URL` | Express API origin embedded in the frontend build |
+| `PORT` | Express listen port |
+| `FLASK_URL` / `FLASK_PREDICT_PATH` | Flask URL and prediction path used by Express |
+| `FLASK_TIMEOUT_MS` | Express-to-Flask request timeout |
+| `CLIENT_ORIGIN` | Exact frontend origin allowed by CORS and used for auth redirects |
+| `MONGODB_URI` | MongoDB Atlas connection string and session-store configuration |
+| `SESSION_SECRET` / `SESSION_MAX_AGE_MS` | Express session signing secret and cookie lifetime |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_CALLBACK_URL` | Google OAuth configuration |
+| `SMTP_HOST` / `SMTP_PORT` / `SMTP_USER` / `SMTP_PASS` / `EMAIL_FROM` | Email verification and password-reset delivery |
+| `AI_API_KEY` / `AI_MODEL`, `GROQ_API_KEY` / `GROQ_MODEL` | Optional Gemini and Groq vision providers |
 
-  `PORT`                  Express listening port, `5001`
-                          if read by the app      
-
-  `FLASK_URL`             Flask service URL used  `http://127.0.0.1:5000`
-                          by Express              
-
-  `CLIENT_ORIGIN`         Allowed frontend origin `http://localhost:5173`
-                          for CORS                
-
-  `MONGODB_URI`           MongoDB connection      `<YOUR_MONGODB_CONNECTION_STRING>`
-                          string                  
-  ------------------------------------------------------------------------------------
-
-Other variables may be required for authentication, email delivery,
-OAuth, or ML configuration. Verify their names in the current source.
-Keep `.env` files out of version control.
+Keep real values in ignored local `.env` files or a secret manager. Never
+put credentials in `VITE_*` variables or frontend bundles.
 
 ## API overview
 
@@ -304,17 +297,140 @@ endpoint details.
 
 ## Deployment overview
 
-The intended production split is:
+The intended AWS deployment split is:
 
--   **Frontend:** Vercel
--   **Express application API:** Render
--   **Flask ML inference service:** Azure
--   **Database:** MongoDB Atlas
+-   **Frontend:** Static Vite build hosted on S3 behind CloudFront.
+-   **Express application API and Flask ML service:** Docker Compose on
+    one EC2 instance; MongoDB Atlas remains external.
+-   **Models:** Mounted from a host artifacts directory. The images do
+    not contain model weights; download them from private S3 before
+    starting Flask.
 
-Set production environment variables in the hosting provider dashboards.
-Configure CORS and cookie settings for the deployed origins, and ensure
-the Express service can reach Flask and MongoDB. Do not expose secrets
-in frontend variables unless they are designed to be public.
+### Containerized backend (Docker Compose)
+
+Docker Compose builds Express and Flask as separate images. Flask uses
+Gunicorn and is reachable by Express at `http://ml:5000` on the Compose
+network. Flask has no published host port. Express is bound to
+`127.0.0.1:5001` for local access or a host-installed reverse proxy; it
+is not exposed on the EC2 public interface. A future reverse proxy
+should expose only ports 80/443 and use a response timeout above 300
+seconds.
+
+Compose first runs a one-shot `model-download` service. It retrieves a
+manifest and model files from private S3, verifies each SHA-256 checksum,
+and writes the files to `dermaintel-api/artifacts/`. Flask mounts this
+directory read-only and starts only after the downloader succeeds; Express
+starts only after Flask's model health check succeeds. The health endpoint
+is available only after required artifact validation and model imports
+succeed; the CNN warm-up remains best-effort, as in the existing Flask
+application. The artifacts are excluded from both the Docker image and Git.
+
+The required files are `skin_model_final_v3_TTA.keras`, `mlp_model.keras`,
+and `feature_scaler.pkl`. `mlp_model.weights.h5` is an optional fourth
+file used only if loading `mlp_model.keras` fails. Place `manifest.json`
+and the files at the configured S3 prefix. Its format is:
+
+```json
+{
+  "artifacts": {
+    "skin_model_final_v3_TTA.keras": "<64-character SHA-256 hex digest>",
+    "mlp_model.keras": "<64-character SHA-256 hex digest>",
+    "feature_scaler.pkl": "<64-character SHA-256 hex digest>",
+    "mlp_model.weights.h5": "<64-character SHA-256 hex digest>"
+  }
+}
+```
+
+Generate each manifest value from the exact file being uploaded; for
+example, on Windows:
+
+```powershell
+Get-FileHash .\dermaintel-api\artifacts\skin_model_final_v3_TTA.keras -Algorithm SHA256
+```
+
+The weights-only file may be omitted; if present in the manifest, it is
+downloaded and verified too. Configure `MODEL_ARTIFACTS_S3_BUCKET`,
+`MODEL_ARTIFACTS_S3_PREFIX`, and `AWS_DEFAULT_REGION` in `.env`. The
+downloader uses boto3's default credential chain and does not accept
+AWS access keys through Compose.
+
+The host artifact directory must exist and be writable by the downloader's
+UID (`10001`). On a clean EC2 checkout, create it with:
+
+```bash
+sudo install -d -o 10001 -g 10001 -m 0755 dermaintel-api/artifacts
+```
+
+For a local Windows checkout, create the directory before Compose if it
+is not already present:
+
+```powershell
+New-Item -ItemType Directory -Force .\dermaintel-api\artifacts
+```
+
+Attach an instance profile allowing `s3:GetObject` for the manifest and
+artifact objects under the configured prefix. If the bucket uses a
+customer-managed KMS key, also grant `kms:Decrypt`. Ensure the container
+can reach IMDSv2 (typically requiring an instance metadata response hop
+limit of at least 2 for bridge networking). Do not place AWS credentials
+in `.env`.
+
+From the repository root, create and edit a local environment file. Do
+not commit it:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Set real values in `.env` for `MODEL_ARTIFACTS_S3_BUCKET`,
+`MODEL_ARTIFACTS_S3_PREFIX`, `AWS_DEFAULT_REGION`, `MONGODB_URI`, `SESSION_SECRET`,
+`CLIENT_ORIGIN`, `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, and
+`GOOGLE_CALLBACK_URL` (register that exact callback URL in Google
+Cloud). Set `NODE_ENV=production` for HTTPS deployment. For local HTTP
+testing, use `NODE_ENV=development`, `CLIENT_ORIGIN=http://localhost:5173`,
+and `GOOGLE_CALLBACK_URL=http://localhost:5001/api/auth/google/callback`.
+Configure `AI_API_KEY`/`AI_MODEL` and/or
+`GROQ_API_KEY`/`GROQ_MODEL` as needed. SMTP variables are required for
+email verification and password-reset delivery.
+
+Build and start the services:
+
+```powershell
+docker compose --env-file .env build
+docker compose --env-file .env up -d
+docker compose --env-file .env ps
+docker compose --env-file .env logs -f model-download ml express
+```
+
+Stop the stack with:
+
+```powershell
+docker compose --env-file .env down
+```
+
+Timeouts are configured as Gunicorn 280 seconds, Express-to-Flask 260
+seconds, React 300 seconds, and a future reverse-proxy response timeout
+of at least 330 seconds. The
+Gunicorn worker timeout intentionally exceeds Express's upstream timeout
+so Gunicorn does not kill a worker first.
+
+### Build the static frontend
+
+Build the frontend separately for S3/CloudFront. Vite embeds the API URL
+in the generated files, so use the production HTTPS API origin for the
+AWS build:
+
+```powershell
+Push-Location .\dermaintel-frontend-auth\dermaintel-frontend
+npm ci
+$env:VITE_API_BASE_URL = "https://api.example.com"
+npm run build
+Pop-Location
+```
+
+Upload the resulting `dist/` directory to the private frontend S3 bucket
+and serve it through CloudFront. `VITE_API_BASE_URL` is public frontend
+configuration, not a place for secrets.
 
 ## Documentation maintenance
 
